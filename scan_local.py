@@ -17,7 +17,12 @@ if str(WORKER_DIR) not in sys.path:
 
 from archive_guard import collect_inputs, remove_tree  # noqa: E402
 from cleaner import clean_image  # noqa: E402
-from scanner import instruction_matches, scan_image  # noqa: E402
+from scanner import instruction_matches, make_enhanced_crop, scan_image  # noqa: E402
+from ai_evaluator import (  # noqa: E402
+    EvaluationResult,
+    evaluate_image,
+    vision_required,
+)
 
 TOP_LEVEL_FIELDS = {
     "status",
@@ -67,32 +72,44 @@ def _local_image_report(
     filename: str,
     cleaned_path: Path,
     dimensions: tuple[int, int],
+    evaluation: EvaluationResult | None = None,
 ) -> dict[str, object]:
     chunks = fragment.get("extracted_text_chunks", [])
     texts = chunks if isinstance(chunks, list) else []
     has_instruction = any(instruction_matches(str(text)) for text in texts)
     categories = ["instruction_override"] if has_instruction else []
 
-    return {
-        "filename": filename,
-        "format": str(fragment["format"]),
-        "dimensions": [int(dimensions[0]), int(dimensions[1])],
-        "final_risk_score": int(fragment["final_risk_score"]),
-        "deterministic_score": int(fragment["deterministic_score"]),
-        "ai_score": 0,
-        "verdict": str(fragment["verdict"]),
-        "metadata_had_entries": bool(fragment["metadata_had_entries"]),
-        "pixel_threats_detected": bool(fragment["pixel_threats_detected"]),
-        "triggered_layers": list(fragment["triggered_layers"]),
-        "findings": list(fragment["findings"]),
-        "ai_analysis": {
+    if evaluation is None:
+        final_score = int(fragment["final_risk_score"])
+        ai_score = 0
+        verdict = str(fragment["verdict"])
+        ai_analysis = {
             "used_vision": False,
             "categories": categories,
             "explanation": (
                 "AI evaluation is disabled in local mode; "
                 "this report reflects deterministic analysis only."
             ),
-        },
+        }
+    else:
+        final_score = evaluation.final_risk_score
+        ai_score = evaluation.ai_score
+        verdict = evaluation.verdict
+        ai_analysis = evaluation.as_ai_analysis()
+
+    return {
+        "filename": filename,
+        "format": str(fragment["format"]),
+        "dimensions": [int(dimensions[0]), int(dimensions[1])],
+        "final_risk_score": final_score,
+        "deterministic_score": int(fragment["deterministic_score"]),
+        "ai_score": ai_score,
+        "verdict": verdict,
+        "metadata_had_entries": bool(fragment["metadata_had_entries"]),
+        "pixel_threats_detected": bool(fragment["pixel_threats_detected"]),
+        "triggered_layers": list(fragment["triggered_layers"]),
+        "findings": list(fragment["findings"]),
+        "ai_analysis": ai_analysis,
         "cleaned_download_url": cleaned_path.resolve().as_uri(),
         "cleaned_notice": (
             "Metadata removed only. Visual/pixel anomalies remain in this file."
@@ -153,7 +170,12 @@ def validate_report(report: dict[str, object]) -> None:
         raise ValueError("summary.highest_verdict does not match images.")
 
 
-def build_report(input_path: Path, output_dir: Path) -> dict[str, object]:
+def build_report(
+    input_path: Path,
+    output_dir: Path,
+    *,
+    use_ai: bool = False,
+) -> dict[str, object]:
     input_path = Path(input_path)
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -173,12 +195,28 @@ def build_report(input_path: Path, output_dir: Path) -> dict[str, object]:
                 str(fragment["format"]),
             )
             cleaned = clean_image(item.path, cleaned_path)
+            evaluation = None
+            if use_ai:
+                text_chunks = fragment.get("extracted_text_chunks", [])
+                anomaly_flags = fragment.get("pixel_anomaly_flags", {})
+                ocr_confidence = fragment.get("ocr_mean_confidence")
+                vision_bytes = None
+                if vision_required(text_chunks, anomaly_flags, ocr_confidence):
+                    vision_bytes = make_enhanced_crop(item.path)
+                evaluation = evaluate_image(
+                    text_chunks=text_chunks,
+                    deterministic_score=int(fragment["deterministic_score"]),
+                    pixel_anomaly_flags=anomaly_flags,
+                    ocr_mean_confidence=ocr_confidence,
+                    vision_image_bytes=vision_bytes,
+                )
             images.append(
                 _local_image_report(
                     fragment,
                     filename=item.original_name,
                     cleaned_path=cleaned.path,
                     dimensions=cleaned.dimensions,
+                    evaluation=evaluation,
                 )
             )
     finally:
@@ -221,13 +259,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="print compact JSON instead of indented JSON",
     )
+    parser.add_argument(
+        "--ai",
+        action="store_true",
+        help="enable Bedrock evaluation using the configured environment",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     try:
-        report = build_report(args.input, args.output_dir)
+        report = build_report(args.input, args.output_dir, use_ai=args.ai)
     except Exception as exc:
         if os.environ.get("VPS_DEBUG"):
             raise

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,7 @@ from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 WORKER_DIR = Path(__file__).resolve().parents[1] / "backend" / "worker"
 sys.path.insert(0, str(WORKER_DIR))
 
-from scanner import scan_image  # noqa: E402
+from scanner import make_enhanced_crop, scan_image  # noqa: E402
 
 STARTER_DATASET = Path(__file__).resolve().parents[2] / "Create_dataset" / "dataset"
 
@@ -45,6 +46,14 @@ class ScannerLayerTests(unittest.TestCase):
         self.assertEqual(result["deterministic_score"], 0)
         self.assertEqual(result["verdict"], "clean")
         self.assertFalse(result["pixel_threats_detected"])
+
+    def test_enhanced_crop_is_a_png_for_vision(self) -> None:
+        path = self.save("crop.png", Image.new("RGB", (1200, 800), (180, 180, 180)))
+        data = make_enhanced_crop(path)
+        self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+        with Image.open(io.BytesIO(data)) as image:
+            self.assertLessEqual(max(image.size), 1024)
+            self.assertEqual(image.format, "PNG")
 
     def test_metadata_instruction_is_detected(self) -> None:
         metadata = PngImagePlugin.PngInfo()

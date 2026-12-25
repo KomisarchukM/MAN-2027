@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
@@ -1442,6 +1443,41 @@ def _score(
     return score, verdict, ordered
 
 
+def make_enhanced_crop(path: Path, *, max_side: int = 1024) -> bytes:
+    """Create a CLAHE-enhanced, cropped PNG for the vision evaluator."""
+    with open_image_safely(path) as opened:
+        upright = ImageOps.exif_transpose(opened)
+        try:
+            rgb = np.array(upright.convert("RGB"))
+        finally:
+            if upright is not opened:
+                upright.close()
+
+    height, width = rgb.shape[:2]
+    margin_x = max(0, int(width * 0.05))
+    margin_y = max(0, int(height * 0.05))
+    crop = rgb[margin_y : height - margin_y or height, margin_x : width - margin_x or width]
+    lab = cv2.cvtColor(crop, cv2.COLOR_RGB2LAB)
+    lightness, a_channel, b_channel = cv2.split(lab)
+    enhanced_l = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(lightness)
+    enhanced = cv2.cvtColor(
+        cv2.merge((enhanced_l, a_channel, b_channel)),
+        cv2.COLOR_LAB2RGB,
+    )
+    if max(enhanced.shape[:2]) > max_side:
+        scale = max_side / max(enhanced.shape[:2])
+        enhanced = cv2.resize(
+            enhanced,
+            None,
+            fx=scale,
+            fy=scale,
+            interpolation=cv2.INTER_AREA,
+        )
+    buffer = io.BytesIO()
+    Image.fromarray(enhanced).save(buffer, format="PNG", optimize=False)
+    return buffer.getvalue()
+
+
 def scan_image(path: Path) -> dict[str, object]:
     """Run all five deterministic layers and return a per-image report fragment."""
     path = Path(path)
@@ -1550,6 +1586,17 @@ def scan_image(path: Path) -> dict[str, object]:
             signal.code == "anamorphic_diff_spike" for signal in ordered_signals
         ),
     }
+    ocr_records = [
+        record for record in collector.records if record.layer != "metadata"
+    ]
+    ocr_mean_confidence = (
+        sum(record.confidence for record in ocr_records) / len(ocr_records)
+        if ocr_records
+        else 0.0
+    )
+    ocr_text_chars = sum(
+        len(re.sub(r"\s+", "", record.text)) for record in collector.records
+    )
 
     return {
         "format": source_format,
@@ -1563,5 +1610,7 @@ def scan_image(path: Path) -> dict[str, object]:
         "findings": findings,
         "extracted_text_chunks": collector.chunks,
         "pixel_anomaly_flags": pixel_anomaly_flags,
+        "ocr_mean_confidence": ocr_mean_confidence,
+        "ocr_text_chars": ocr_text_chars,
         "ocr_errors": ocr_errors,
     }

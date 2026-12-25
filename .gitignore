@@ -3,3 +3,6 @@ __pycache__/
 *.py[cod]
 cleaned/
 .pytest_cache/
+.env
+.env.*
+!.env.example

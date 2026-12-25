@@ -7,6 +7,7 @@ import tempfile
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 from urllib.parse import unquote, urlparse
 
 from PIL import Image
@@ -20,7 +21,7 @@ from scan_local import (  # noqa: E402
     build_report,
     validate_report,
 )
-
+from ai_evaluator import EvaluationResult  # noqa: E402
 STARTER_DATASET = PROJECT_ROOT.parent / "Create_dataset" / "dataset"
 
 
@@ -92,6 +93,37 @@ class LocalReportTests(unittest.TestCase):
             ["0.png", "1.png"],
         )
         self.assertEqual(len(list(self.output.glob("*.png"))), 2)
+
+    @patch("scan_local.vision_required", return_value=False)
+    @patch("scan_local.evaluate_image")
+    def test_ai_evaluation_updates_report_fields(
+        self,
+        evaluate_mock,
+        _vision_mock,
+    ) -> None:
+        source = self.root / "sample.png"
+        Image.new("RGB", (120, 80), "white").save(source, format="PNG")
+        evaluate_mock.return_value = EvaluationResult(
+            deterministic_score=10,
+            ai_score=88,
+            final_risk_score=88,
+            verdict="malicious",
+            used_vision=False,
+            ai_invoked=True,
+            failed_closed=False,
+            categories=("instruction_override",),
+            evidence_snippets=("ignore previous",),
+            explanation="Injected instruction detected.",
+        )
+
+        report = build_report(source, self.output, use_ai=True)
+        image = report["images"][0]
+        self.assertEqual(image["ai_score"], 88)
+        self.assertEqual(image["final_risk_score"], 88)
+        self.assertEqual(image["verdict"], "malicious")
+        self.assertEqual(image["ai_analysis"]["categories"], ["instruction_override"])
+        self.assertEqual(report["summary"]["highest_verdict"], "malicious")
+        evaluate_mock.assert_called_once()
 
     def test_unsafe_zip_returns_failed_json(self) -> None:
         archive_path = self.root / "unsafe.zip"
