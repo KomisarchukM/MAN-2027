@@ -6,5 +6,10 @@
 __pycache__/
 *.py[cod]
 cleaned/
+.aws-sam/
+backend/api/
+scripts/
+template.yaml
+samconfig.toml
 tests/
 *.log

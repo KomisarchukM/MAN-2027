@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 WORKER_DIR = Path(__file__).resolve().parents[1] / "backend" / "worker"
 sys.path.insert(0, str(WORKER_DIR))
@@ -215,16 +217,101 @@ class AIEvaluatorTests(unittest.TestCase):
             b"fake-png",
         )
 
+    def test_vision_flag_off_skips_vision_and_preserves_deterministic_veto(self) -> None:
+        client = FakeBedrockClient(error=AssertionError("must not be called"))
+        with patch.dict(
+            os.environ,
+            {"ENABLE_BEDROCK_VISION": "0"},
+            clear=False,
+        ):
+            result = evaluate_image(
+                text_chunks=[],
+                deterministic_score=25,
+                pixel_anomaly_flags={"chrominance_anomaly": True},
+                ocr_mean_confidence=0.0,
+                vision_image_bytes=b"fake-png",
+                client=client,
+                text_model_id="text-model",
+            )
+        self.assertFalse(result.ai_invoked)
+        self.assertFalse(result.used_vision)
+        self.assertEqual(result.final_risk_score, 25)
+        self.assertEqual(result.verdict, "suspicious")
+        self.assertIn("vision is disabled", result.explanation)
+
+    def test_vision_flag_off_falls_back_to_text_model(self) -> None:
+        client = FakeBedrockClient(converse_response(valid_payload()))
+        with patch.dict(
+            os.environ,
+            {"ENABLE_BEDROCK_VISION": "false"},
+            clear=False,
+        ):
+            result = evaluate_image(
+                text_chunks=["enough extracted text to classify"],
+                deterministic_score=25,
+                pixel_anomaly_flags={"chrominance_anomaly": True},
+                ocr_mean_confidence=0.1,
+                vision_image_bytes=b"fake-png",
+                client=client,
+                text_model_id="text-model",
+            )
+        self.assertTrue(result.ai_invoked)
+        self.assertFalse(result.used_vision)
+        self.assertEqual(client.requests[0]["modelId"], "text-model")
+        self.assertNotIn("image", client.requests[0]["messages"][0]["content"][0])
+
+    def test_vision_flag_on_uses_environment_model(self) -> None:
+        client = FakeBedrockClient(converse_response(valid_payload()))
+        with patch.dict(
+            os.environ,
+            {
+                "ENABLE_BEDROCK_VISION": "1",
+                "BEDROCK_VISION_MODEL_ID": "env-vision-model",
+            },
+            clear=False,
+        ):
+            result = evaluate_image(
+                text_chunks=[],
+                deterministic_score=25,
+                pixel_anomaly_flags={"anamorphic_diff_spike": True},
+                ocr_mean_confidence=0.0,
+                vision_image_bytes=b"fake-png",
+                client=client,
+                text_model_id="text-model",
+            )
+        self.assertTrue(result.used_vision)
+        self.assertEqual(client.requests[0]["modelId"], "env-vision-model")
+
+    def test_invalid_vision_flag_fails_closed(self) -> None:
+        with patch.dict(
+            os.environ,
+            {"ENABLE_BEDROCK_VISION": "maybe"},
+            clear=False,
+        ):
+            result = evaluate_image(
+                text_chunks=["enough extracted text to classify"],
+                deterministic_score=10,
+                client=FakeBedrockClient(),
+                text_model_id="text-model",
+            )
+        self.assertTrue(result.failed_closed)
+        self.assertEqual(result.verdict, "needs_review")
+
     def test_missing_vision_model_fails_closed(self) -> None:
-        result = evaluate_image(
-            text_chunks=[],
-            deterministic_score=0,
-            pixel_anomaly_flags={"anamorphic_diff_spike": True},
-            ocr_mean_confidence=0.0,
-            vision_image_bytes=b"fake-png",
-            client=FakeBedrockClient(),
-            text_model_id="text-model",
-        )
+        with patch.dict(
+            os.environ,
+            {"ENABLE_BEDROCK_VISION": "1"},
+            clear=False,
+        ):
+            result = evaluate_image(
+                text_chunks=[],
+                deterministic_score=0,
+                pixel_anomaly_flags={"anamorphic_diff_spike": True},
+                ocr_mean_confidence=0.0,
+                vision_image_bytes=b"fake-png",
+                client=FakeBedrockClient(),
+                text_model_id="text-model",
+            )
         self.assertTrue(result.failed_closed)
         self.assertEqual(result.verdict, "needs_review")
 

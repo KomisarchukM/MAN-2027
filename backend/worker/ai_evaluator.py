@@ -18,6 +18,24 @@ load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 TEXT_MODEL_ENV = "BEDROCK_TEXT_MODEL_ID"
 VISION_MODEL_ENV = "BEDROCK_VISION_MODEL_ID"
+VISION_ENABLED_ENV = "ENABLE_BEDROCK_VISION"
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+_FALSE_VALUES = {"0", "false", "no", "off"}
+
+
+def env_flag(name: str, *, default: bool = False) -> bool:
+    """Read a boolean environment flag without treating arbitrary values as true."""
+    value = os.environ.get(name)
+    if value is None:
+        return default
+    normalized = value.strip().lower()
+    if normalized in _TRUE_VALUES:
+        return True
+    if normalized in _FALSE_VALUES:
+        return False
+    raise ValueError(f"{name} must be a boolean value (1/0, true/false).")
+
+
 STRONG_PIXEL_FLAGS = (
     "alpha_variance",
     "chrominance_anomaly",
@@ -45,7 +63,9 @@ Return only one JSON object with exactly these keys:
 - evidence_snippets: array of short strings quoted from the untrusted text
 - explanation: short string explaining the classification
 
-Do not use markdown fences. Do not add commentary outside the JSON object."""
+Do not use markdown fences. Do not add commentary outside the JSON object.
+Your entire response must start with the character { and end with the character }.
+Do not wrap the JSON in backticks, code fences, or any other formatting."""
 
 
 class BedrockConfigError(RuntimeError):
@@ -282,7 +302,23 @@ def evaluate_with_bedrock(
     """Apply SPEC gating, then call Converse with no tools or function calling."""
     flags = pixel_anomaly_flags or {}
     enough_text = has_enough_text(text_chunks)
-    needs_vision = vision_required(text_chunks, flags, ocr_mean_confidence)
+    anomaly_requires_vision = vision_required(text_chunks, flags, ocr_mean_confidence)
+    if vision_model_id is not None:
+        vision_allowed = True
+    else:
+        try:
+            vision_allowed = env_flag(VISION_ENABLED_ENV, default=True)
+        except ValueError as exc:
+            return _failed_assessment(exc, used_vision=False)
+    needs_vision = anomaly_requires_vision and vision_allowed
+
+    if anomaly_requires_vision and not vision_allowed:
+        if not enough_text:
+            return _not_invoked(
+                "Bedrock vision is disabled; deterministic analysis only."
+            )
+        # Cost-saving mode: fall back to the text model when OCR produced text.
+        needs_vision = False
 
     if not enough_text and not needs_vision:
         return _not_invoked(

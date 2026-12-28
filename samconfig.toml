@@ -1,0 +1,20 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "visual-prompt-scanner"
+region = "eu-north-1"
+
+[default.build.parameters]
+use_container = true
+cached = true
+
+[default.deploy.parameters]
+stack_name = "visual-prompt-scanner"
+region = "eu-north-1"
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+resolve_image_repos = true
+confirm_changeset = true
+parameter_overrides = "EnableDailyQuota=1 GlobalDailyLimit=50 EnableBedrock=1 EnableBedrockVision=0 BedrockTextModelId=eu.amazon.nova-micro-v1:0 BedrockVisionModelId=eu.amazon.nova-lite-v1:0 AllowedOrigin=http://localhost:5173 WorkerImageTag=v2"
+# DemoPasscode is intentionally not stored here. Pass it at deploy time.
+# parameter_overrides = "DemoPasscode=..."

@@ -3,6 +3,7 @@ __pycache__/
 *.py[cod]
 cleaned/
 .pytest_cache/
+.aws-sam/
 .env
 .env.*
 !.env.example

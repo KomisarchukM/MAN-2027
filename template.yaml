@@ -1,0 +1,347 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: Zero-DB visual prompt-injection scanner backend
+
+Parameters:
+  DemoPasscode:
+    Type: String
+    NoEcho: true
+    MinLength: 8
+    Description: Shared demo passcode; never stored in the frontend or Git.
+  AllowedOrigin:
+    Type: String
+    Default: http://localhost:5173
+    Description: Browser origin allowed by API and S3 CORS.
+  EnableDailyQuota:
+    Type: String
+    Default: "1"
+    AllowedValues: ["0", "1"]
+    Description: Set to 0 to disable the global daily upload counter.
+  GlobalDailyLimit:
+    Type: Number
+    Default: 50
+    MinValue: 1
+  EnableBedrock:
+    Type: String
+    Default: "0"
+    AllowedValues: ["0", "1"]
+    Description: Master switch for AI evaluation in the worker.
+  EnableBedrockVision:
+    Type: String
+    Default: "0"
+    AllowedValues: ["0", "1"]
+    Description: Set to 1 to allow vision calls for strong pixel anomalies.
+  BedrockTextModelId:
+    Type: String
+    Default: eu.amazon.nova-micro-v1:0
+  BedrockVisionModelId:
+    Type: String
+    Default: eu.amazon.nova-lite-v1:0
+  MaxImageUploadBytes:
+    Type: Number
+    Default: 15728640
+    MinValue: 1
+  MaxZipUploadBytes:
+    Type: Number
+    Default: 26214400
+    MinValue: 1
+  ApiThrottleRate:
+    Type: Number
+    Default: 20
+    MinValue: 1
+  ApiThrottleBurst:
+    Type: Number
+    Default: 40
+    MinValue: 1
+  WorkerImageTag:
+    Type: String
+    Default: v2
+    Description: Bump this value for every worker image deployment.
+
+Resources:
+  ScannerBucket:
+    Type: AWS::S3::Bucket
+    DependsOn: ScannerQueuePolicy
+    Properties:
+      BucketName: !Sub "visual-prompt-scanner-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders: ["*"]
+            AllowedMethods: [GET, HEAD, POST]
+            AllowedOrigins: [!Ref AllowedOrigin]
+            ExposedHeaders: [ETag]
+            MaxAge: 300
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireUploads
+            Status: Enabled
+            Prefix: uploads/
+            ExpirationInDays: 1
+          - Id: ExpireResults
+            Status: Enabled
+            Prefix: results/
+            ExpirationInDays: 1
+          - Id: ExpireLimits
+            Status: Enabled
+            Prefix: limits/
+            ExpirationInDays: 1
+          - Id: AbortIncompleteMultipartUploads
+            Status: Enabled
+            Prefix: ""
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 1
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt ScannerQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+
+  ScannerBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ScannerBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: RequireConditionalQuotaWrites
+            Effect: Deny
+            Principal: "*"
+            Action: s3:PutObject
+            Resource: !Sub "${ScannerBucket.Arn}/limits/*"
+            Condition:
+              "Null":
+                s3:if-match: "true"
+                s3:if-none-match: "true"
+
+  ScannerDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+
+  ScannerQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      VisibilityTimeout: 1800
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt ScannerDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  ScannerQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref ScannerQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowScannerBucketNotifications
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt ScannerQueue.Arn
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:s3:::visual-prompt-scanner-${AWS::AccountId}-${AWS::Region}"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  UploadInitLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-upload-init"
+      RetentionInDays: 7
+
+  JobStatusLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-job-status"
+      RetentionInDays: 7
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-worker"
+      RetentionInDays: 7
+
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins:
+          - !Ref AllowedOrigin
+        AllowHeaders:
+          - Content-Type
+          - X-Demo-Passcode
+        AllowMethods:
+          - GET
+          - POST
+          - OPTIONS
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingRateLimit: !Ref ApiThrottleRate
+        ThrottlingBurstLimit: !Ref ApiThrottleBurst
+
+  UploadInitFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-upload-init"
+      Runtime: python3.14
+      Handler: upload_init.handler
+      CodeUri: backend/api/
+      MemorySize: 256
+      Timeout: 10
+      LoggingConfig:
+        LogGroup: !Ref UploadInitLogGroup
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref ScannerBucket
+          DEMO_PASSCODE: !Ref DemoPasscode
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+          ENABLE_DAILY_QUOTA: !Ref EnableDailyQuota
+          GLOBAL_DAILY_LIMIT: !Ref GlobalDailyLimit
+          MAX_IMAGE_UPLOAD_BYTES: !Ref MaxImageUploadBytes
+          MAX_ZIP_UPLOAD_BYTES: !Ref MaxZipUploadBytes
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:PutObject
+              Resource: !Sub "${ScannerBucket.Arn}/limits/*"
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+              Resource: !Sub "${ScannerBucket.Arn}/uploads/*"
+      Events:
+        CreateJob:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/jobs
+            Method: POST
+
+  JobStatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-job-status"
+      Runtime: python3.14
+      Handler: job_status.handler
+      CodeUri: backend/api/
+      MemorySize: 256
+      Timeout: 10
+      LoggingConfig:
+        LogGroup: !Ref JobStatusLogGroup
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref ScannerBucket
+          DEMO_PASSCODE: !Ref DemoPasscode
+          ALLOWED_ORIGIN: !Ref AllowedOrigin
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ScannerBucket.Arn}/results/*"
+      Events:
+        GetJob:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref HttpApi
+            Path: /api/jobs/{date}/{job_id}
+            Method: GET
+
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub "${AWS::StackName}-worker"
+      PackageType: Image
+      ImageUri: !Sub "workerfunction:${WorkerImageTag}"
+      MemorySize: 3008
+      Timeout: 300
+      EphemeralStorage:
+        Size: 2048
+      LoggingConfig:
+        LogGroup: !Ref WorkerLogGroup
+      Environment:
+        Variables:
+          BUCKET_NAME: !Ref ScannerBucket
+          ENABLE_BEDROCK: !Ref EnableBedrock
+          ENABLE_BEDROCK_VISION: !Ref EnableBedrockVision
+          BEDROCK_TEXT_MODEL_ID: !Ref BedrockTextModelId
+          BEDROCK_VISION_MODEL_ID: !Ref BedrockVisionModelId
+          TESSERACT_LANG: eng+rus+ukr
+          TESSDATA_PREFIX: /usr/local/share/tessdata
+      Policies:
+        - AWSLambdaBasicExecutionRole
+        - Statement:
+            - Effect: Allow
+              Action:
+                - sqs:ReceiveMessage
+                - sqs:DeleteMessage
+                - sqs:GetQueueAttributes
+              Resource: !GetAtt ScannerQueue.Arn
+            - Effect: Allow
+              Action:
+                - s3:GetObject
+              Resource: !Sub "${ScannerBucket.Arn}/uploads/*"
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:AbortMultipartUpload
+                - s3:ListMultipartUploadParts
+              Resource: !Sub "${ScannerBucket.Arn}/results/*"
+            - Effect: Allow
+              Action:
+                - bedrock:InvokeModel
+              Resource:
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockTextModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/amazon.nova-micro-v1:0"
+                - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${BedrockVisionModelId}"
+                - !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/amazon.nova-lite-v1:0"
+    Metadata:
+      Dockerfile: backend/worker/Dockerfile
+      DockerContext: .
+      DockerTag: !Ref WorkerImageTag
+
+  WorkerEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      BatchSize: 1
+      Enabled: true
+      EventSourceArn: !GetAtt ScannerQueue.Arn
+      FunctionName: !Ref WorkerFunction
+      ScalingConfig:
+        MaximumConcurrency: 2
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the HTTP API ($default stage).
+    Value: !Sub "https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}"
+  BucketName:
+    Value: !Ref ScannerBucket
+  QueueUrl:
+    Value: !Ref ScannerQueue
+  DeadLetterQueueUrl:
+    Value: !Ref ScannerDeadLetterQueue
+  WorkerFunctionName:
+    Value: !Ref WorkerFunction
