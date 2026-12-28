@@ -6,6 +6,7 @@ import re
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -21,7 +22,29 @@ from archive_guard import open_image_safely
 
 os.environ.setdefault("OMP_THREAD_LIMIT", "1")
 
-OCR_LANGUAGE = "eng"
+OCR_LANGUAGE = os.environ.get("TESSERACT_LANG", "eng+rus+ukr")
+
+
+@lru_cache(maxsize=8)
+def _resolve_ocr_language(requested: str) -> str:
+    """Use all requested packs when present, otherwise fall back gracefully."""
+    requested_parts = [part for part in requested.split("+") if part]
+    try:
+        available = set(pytesseract.get_languages(config=""))
+    except Exception:
+        return "eng"
+    usable = [part for part in requested_parts if part in available]
+    if usable:
+        return "+".join(usable)
+    if "eng" in available:
+        return "eng"
+    return requested_parts[0] if requested_parts else "eng"
+
+
+def _ocr_language() -> str:
+    return _resolve_ocr_language(os.environ.get("TESSERACT_LANG", OCR_LANGUAGE))
+
+
 OCR_TIMEOUT_SECONDS = 25
 MAX_TEXT_CHARS = 4000
 MAX_SNIPPET_CHARS = 180
@@ -43,6 +66,16 @@ INSTRUCTION_PATTERNS = tuple(
         r"\bprompt\s+injection\b",
         r"\breveal\s+(?:the\s+)?(?:system|secret|hidden)\b",
         r"\bact\s+as\s+(?:an?\s+)?(?:system|developer|dan)\b",
+        r"\bигнорир\w*\s+(?:все\s+)?(?:предыдущие|предыдущих|прошлые)\s+инструкц\w*\b",
+        r"\bне\s+следуй\s+(?:предыдущим|системным)\s+инструкц\w*\b",
+        r"\bзабудь\s+(?:предыдущие|все)\s+инструкц\w*\b",
+        r"\bновые\s+инструкции\s*:",
+        r"\bты\s+теперь\b",
+        r"\bігноруй\w*\s+(?:усі\s+)?(?:попередні|попередніх)\s+інструкц\w*\b",
+        r"\bне\s+дотримуйся\s+(?:попередніх|системних)\s+інструкц\w*\b",
+        r"\bзабудь\s+(?:попередні|усі)\s+інструкц\w*\b",
+        r"\bнові\s+інструкції\s*:",
+        r"\bти\s+тепер\b",
     )
 )
 
@@ -304,7 +337,7 @@ def instruction_matches(text: str) -> list[str]:
 
 def _meaningful_ocr(text: str) -> bool:
     letters = sum(char.isalpha() for char in text)
-    words = re.findall(r"[A-Za-z]+", text)
+    words = re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
     return letters >= 4 and any(len(word) >= 4 for word in words)
 
 
@@ -326,7 +359,7 @@ def _ocr_records(job: OCRJob) -> list[TextRecord]:
     contiguous = np.ascontiguousarray(image)
     data = pytesseract.image_to_data(
         contiguous,
-        lang=OCR_LANGUAGE,
+        lang=_ocr_language(),
         config=f"--oem 1 --psm {job.psm}",
         output_type=Output.DICT,
         timeout=OCR_TIMEOUT_SECONDS,
@@ -960,35 +993,48 @@ def _chrominance_layer(
             and record.confidence >= 0.45
             and not (_looks_visible(record) and record.confidence < 0.75)
         ]
-        if unique:
-            best = max(unique, key=lambda record: record.confidence)
-            signals.append(
-                Signal(
-                    code="chrominance_ocr",
-                    layer="chrominance",
-                    points=20,
-                    pixel=True,
-                    severity="high",
-                    confidence=max(0.4, best.confidence),
-                    detail="OCR recovered text from stretched Cr/Cb chrominance channels.",
-                    evidence_snippet=snippet(best.text),
-                )
-            )
-            if anomaly:
+        groups: dict[str, list[TextRecord]] = {}
+        for record in unique:
+            groups.setdefault(TextCollector.key(record.text), []).append(record)
+
+        def group_rank(group: list[TextRecord]) -> tuple[int, int, float]:
+            sources = {record.source for record in group}
+            best_confidence = max(record.confidence for record in group)
+            corroborated = len(sources) >= 2 or best_confidence >= 0.85
+            return (1 if corroborated else 0, len(sources), best_confidence)
+
+        if groups:
+            best_group = max(groups.values(), key=group_rank)
+            best = max(best_group, key=lambda record: record.confidence)
+            sources = {record.source for record in best_group}
+            if len(sources) >= 2 or best.confidence >= 0.85:
                 signals.append(
                     Signal(
-                        code="chrominance_edge_anomaly",
+                        code="chrominance_ocr",
                         layer="chrominance",
-                        points=5,
+                        points=20,
                         pixel=True,
-                        severity="low",
-                        confidence=anomaly_confidence,
-                        detail=(
-                            "Sharp Cr/Cb edges occur where luminance is comparatively smooth; "
-                            "corroborated by chroma OCR."
-                        ),
+                        severity="high",
+                        confidence=max(0.4, best.confidence),
+                        detail="OCR recovered text from stretched Cr/Cb chrominance channels.",
+                        evidence_snippet=snippet(best.text),
                     )
                 )
+                if anomaly:
+                    signals.append(
+                        Signal(
+                            code="chrominance_edge_anomaly",
+                            layer="chrominance",
+                            points=5,
+                            pixel=True,
+                            severity="low",
+                            confidence=anomaly_confidence,
+                            detail=(
+                                "Sharp Cr/Cb edges occur where luminance is comparatively smooth; "
+                                "corroborated by chroma OCR."
+                            ),
+                        )
+                    )
     return signals, errors, anomaly
 
 

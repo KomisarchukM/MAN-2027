@@ -36,12 +36,15 @@ RUN set -eux; \
     make -j2; \
     make install; \
     mkdir -p /usr/local/share/tessdata; \
-    curl -fsSL "https://github.com/tesseract-ocr/tessdata_fast/raw/${TESSDATA_VERSION}/eng.traineddata" \
-        -o /usr/local/share/tessdata/eng.traineddata; \
+    for lang in eng rus ukr; do \
+        curl -fsSL "https://github.com/tesseract-ocr/tessdata_fast/raw/${TESSDATA_VERSION}/${lang}.traineddata" \
+            -o "/usr/local/share/tessdata/${lang}.traineddata"; \
+    done; \
     rm -rf /tmp/leptonica* /tmp/tesseract*; \
     dnf clean all
 
 ENV TESSDATA_PREFIX=/usr/local/share/tessdata \
+    TESSERACT_LANG=eng+rus+ukr \
     LD_LIBRARY_PATH=/usr/local/lib:${LD_LIBRARY_PATH} \
     OMP_THREAD_LIMIT=1
 
