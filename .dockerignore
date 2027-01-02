@@ -8,8 +8,10 @@ __pycache__/
 cleaned/
 .aws-sam/
 backend/api/
+frontend/
 scripts/
 template.yaml
 samconfig.toml
+amplify.yml
 tests/
 *.log

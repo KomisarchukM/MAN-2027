@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="description" content="Scan images for visual prompt injections." />
+    <title>Visual Prompt Injection Scanner</title>
+  </head>
+  <body>
+    <div class="page">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Visual security demo</p>
+          <h1>Visual Prompt Injection Scanner</h1>
+          <p class="muted">Inspect PNG, JPEG, and ZIP uploads for hidden visual instructions.</p>
+        </div>
+        <button id="theme-toggle" class="secondary" type="button">Dark</button>
+      </header>
+
+      <main>
+        <section id="passcode-view" class="card" aria-labelledby="passcode-title">
+          <h2 id="passcode-title">Enter the demo passcode</h2>
+          <p class="muted">The passcode is kept only in this browser tab's session storage.</p>
+          <form id="passcode-form">
+            <label class="label" for="passcode">Passcode</label>
+            <input id="passcode" class="input" type="password" autocomplete="current-password" required />
+            <button class="primary" type="submit">Continue</button>
+          </form>
+          <p id="passcode-error" class="error" role="alert" hidden></p>
+        </section>
+
+        <section id="app-view" hidden>
+          <div class="card">
+            <h2>Scan an image or archive</h2>
+            <div
+              id="dropzone"
+              class="dropzone"
+              role="button"
+              tabindex="0"
+              aria-label="Choose or drop a PNG, JPEG, or ZIP file"
+            >
+              <input id="file-input" type="file" accept=".png,.jpg,.jpeg,.zip" hidden />
+              <p><strong>Choose a file</strong> or drop it here</p>
+              <p class="muted">PNG, JPG, JPEG, or ZIP · 15 MB image / 25 MB ZIP maximum</p>
+            </div>
+            <p id="file-hint" class="error" role="alert" hidden></p>
+            <p id="selected-file" class="muted" aria-live="polite"></p>
+            <div class="actions">
+              <button id="scan-button" class="primary" type="button" disabled>Scan file</button>
+              <button id="reset-button" class="secondary" type="button" hidden>Scan another</button>
+            </div>
+            <p id="status" class="status" role="status" aria-live="polite"></p>
+          </div>
+
+          <section id="results" aria-label="Scan results" aria-live="polite"></section>
+        </section>
+      </main>
+
+      <footer class="footer">
+        English, Russian, and Ukrainian OCR · Metadata-only cleaning · Files are queued for
+        S3 deletion after approximately 1–2 days.
+      </footer>
+    </div>
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
