@@ -15,6 +15,6 @@ capabilities = "CAPABILITY_IAM"
 resolve_s3 = true
 resolve_image_repos = true
 confirm_changeset = true
-parameter_overrides = "EnableDailyQuota=1 GlobalDailyLimit=50 EnableBedrock=1 EnableBedrockVision=0 BedrockTextModelId=eu.amazon.nova-micro-v1:0 BedrockVisionModelId=eu.amazon.nova-lite-v1:0 AllowedOrigin=http://localhost:5173 WorkerImageTag=v2"
+parameter_overrides = "EnableDailyQuota=1 GlobalDailyLimit=50 EnableBedrock=1 EnableBedrockVision=0 BedrockTextModelId=eu.amazon.nova-micro-v1:0 BedrockVisionModelId=eu.amazon.nova-lite-v1:0 AllowedOrigin=https://vpi-scanner.pp.ua WorkerImageTag=v2"
 # DemoPasscode is intentionally not stored here. Pass it at deploy time.
 # parameter_overrides = "DemoPasscode=..."

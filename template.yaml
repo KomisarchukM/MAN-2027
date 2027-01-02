@@ -10,7 +10,7 @@ Parameters:
     Description: Shared demo passcode; never stored in the frontend or Git.
   AllowedOrigin:
     Type: String
-    Default: http://localhost:5173
+    Default: https://vpi-scanner.pp.ua
     Description: Browser origin allowed by API and S3 CORS.
   EnableDailyQuota:
     Type: String
