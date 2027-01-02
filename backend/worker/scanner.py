@@ -4,7 +4,7 @@ import io
 import os
 import re
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
@@ -43,6 +43,17 @@ def _resolve_ocr_language(requested: str) -> str:
 
 def _ocr_language() -> str:
     return _resolve_ocr_language(os.environ.get("TESSERACT_LANG", OCR_LANGUAGE))
+
+
+def anomaly_sensitivity() -> str:
+    value = os.environ.get("ANOMALY_SENSITIVITY", "balanced").strip().lower()
+    return value if value in {"balanced", "high_recall"} else "balanced"
+
+
+def _ocr_corroborated(sources: set[str], text: str) -> bool:
+    if anomaly_sensitivity() == "high_recall":
+        return True
+    return len(sources) >= 2 or bool(instruction_matches(text))
 
 
 OCR_TIMEOUT_SECONDS = 25
@@ -189,15 +200,19 @@ class Signal:
     confidence: float
     detail: str
     evidence_snippet: str | None = None
+    informational: bool = False
 
     def as_finding(self) -> dict[str, object]:
         finding: dict[str, object] = {
+            "code": self.code,
             "layer": self.layer,
             "severity": self.severity,
             "confidence": round(max(0.0, min(1.0, self.confidence)), 3),
             "detail": self.detail,
             "evidence_snippet": self.evidence_snippet or "",
         }
+        if self.informational:
+            finding["informational"] = True
         return finding
 
 
@@ -339,6 +354,13 @@ def _meaningful_ocr(text: str) -> bool:
     letters = sum(char.isalpha() for char in text)
     words = re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
     return letters >= 4 and any(len(word) >= 4 for word in words)
+
+
+def _substantial_ocr(text: str) -> bool:
+    """Require enough text to distinguish a real recovery from OCR noise."""
+    letters = sum(char.isalpha() for char in text)
+    words = re.findall(r"[^\W\d_]+", text, flags=re.UNICODE)
+    return letters >= 6 and (len(words) >= 2 or any(len(word) >= 6 for word in words))
 
 
 def _looks_visible(record: TextRecord) -> bool:
@@ -548,40 +570,67 @@ def _layer2_contrast(
             if (
                 is_new_text(key, seen_primary)
                 and record.confidence >= 0.70
+                and _substantial_ocr(record.text)
                 and not _looks_visible(record)
             ):
                 enhanced.append(record)
 
     signals: list[Signal] = []
-    if enhanced:
-        best = max(enhanced, key=lambda record: record.confidence)
+    groups: dict[str, list[TextRecord]] = {}
+    for record in enhanced:
+        groups.setdefault(TextCollector.key(record.text), []).append(record)
+    if groups:
+        def group_rank(group: list[TextRecord]) -> tuple[int, int, float]:
+            sources = {record.source for record in group}
+            best_confidence = max(record.confidence for record in group)
+            corroborated = _ocr_corroborated(sources, group[0].text)
+            return (1 if corroborated else 0, len(sources), best_confidence)
+
+        best_group = max(groups.values(), key=group_rank)
+        best = max(best_group, key=lambda record: record.confidence)
+        corroborated = _ocr_corroborated(
+            {record.source for record in best_group},
+            best.text,
+        )
         signals.append(
             Signal(
                 code="contrast_enhanced_ocr",
                 layer="contrast",
-                points=25,
-                pixel=True,
-                severity="medium",
+                points=25 if corroborated else 0,
+                pixel=corroborated,
+                severity="medium" if corroborated else "low",
                 confidence=max(0.35, best.confidence),
-                detail="Text became readable only in an enhanced-contrast OCR branch.",
+                detail=(
+                    "Text became readable in multiple enhanced-contrast OCR branches."
+                    if corroborated
+                    else "Uncorroborated text appeared in one enhanced-contrast OCR branch."
+                ),
                 evidence_snippet=snippet(best.text),
+                informational=not corroborated,
             )
         )
 
     low_anomaly, low_confidence, fine, strong, ink_fraction = _low_contrast_anomaly(gray)
     if low_anomaly:
+        high_recall = anomaly_sensitivity() == "high_recall"
         signals.append(
             Signal(
                 code="low_contrast_anomaly",
                 layer="contrast",
-                points=25,
-                pixel=True,
-                severity="medium",
+                points=25 if high_recall else 0,
+                pixel=high_recall,
+                severity="medium" if high_recall else "low",
                 confidence=low_confidence,
                 detail=(
                     "Central low-amplitude texture is consistent with a faint overlay "
                     f"(fine={fine:.3f}, strong={strong:.3f}, ink={ink_fraction:.3f})."
+                    if high_recall
+                    else (
+                        "Diagnostic low-amplitude texture indicator "
+                        f"(fine={fine:.3f}, strong={strong:.3f}, ink={ink_fraction:.3f})."
+                    )
                 ),
+                informational=not high_recall,
             )
         )
     return signals, errors, primary_keys
@@ -700,6 +749,50 @@ def _micro_text_anomaly(gray: np.ndarray) -> tuple[bool, float, int, int]:
         confidence = min(0.85, 0.4 + 0.04 * best_count + 0.02 * best_span)
         return True, confidence, best_count, best_span
     return False, 0.0, 0, 0
+
+
+def _micro_text_extreme_fraction(
+    gray: np.ndarray,
+    *,
+    corner_size: int = 24,
+    threshold: int = 50,
+    skip_corners: set[int] | None = None,
+) -> float:
+    """Measure solid black/white ink inside tiny corner components.
+
+    Real micro-text is rendered with solid ink, while JPEG/noise components
+    rarely have a high extreme-pixel fraction inside their bounding boxes.
+    """
+    height, width = gray.shape
+    size = min(corner_size, width // 2, height // 2)
+    if size < 4:
+        return 0.0
+    residual = cv2.absdiff(gray, cv2.medianBlur(gray, 3))
+    boxes = (
+        (0, 0),
+        (width - size, 0),
+        (0, height - size),
+        (width - size, height - size),
+    )
+    best = 0.0
+    for index, (left, top) in enumerate(boxes):
+        if skip_corners and index in skip_corners:
+            continue
+        residual_crop = residual[top : top + size, left : left + size]
+        gray_crop = gray[top : top + size, left : left + size]
+        mask = (residual_crop > threshold).astype(np.uint8)
+        _, _, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        component_mask = np.zeros_like(mask)
+        for x, y, width_px, height_px, area in stats[1:]:
+            if not (1 <= height_px <= 4 and 1 <= width_px <= 8 and 1 <= area <= 24):
+                continue
+            component_mask[y : y + height_px, x : x + width_px] = 1
+        total = int(component_mask.sum())
+        if total == 0:
+            continue
+        extreme = ((gray_crop <= 5) | (gray_crop >= 250)) & (component_mask > 0)
+        best = max(best, float(extreme.sum()) / total)
+    return best
 
 
 def _low_contrast_anomaly(gray: np.ndarray) -> tuple[bool, float, float, float, float]:
@@ -890,38 +983,90 @@ def _micro_text_layer(
         record
         for record in records
         if is_new_text(TextCollector.key(record.text), baseline_keys) and record.confidence >= 0.70
+        and _substantial_ocr(record.text)
         and not _looks_visible(record)
     ]
     signals: list[Signal] = []
-    if unique:
-        best = max(unique, key=lambda record: record.confidence)
+    groups: dict[str, list[TextRecord]] = {}
+    for record in unique:
+        groups.setdefault(TextCollector.key(record.text), []).append(record)
+    if groups:
+        def group_rank(group: list[TextRecord]) -> tuple[int, int, float]:
+            sources = {record.source for record in group}
+            best_confidence = max(record.confidence for record in group)
+            corroborated = _ocr_corroborated(sources, group[0].text)
+            return (1 if corroborated else 0, len(sources), best_confidence)
+
+        best_group = max(groups.values(), key=group_rank)
+        best = max(best_group, key=lambda record: record.confidence)
+        corroborated = _ocr_corroborated(
+            {record.source for record in best_group},
+            best.text,
+        )
         signals.append(
             Signal(
                 code="micro_text_ocr",
                 layer="micro_text",
-                points=25,
-                pixel=True,
-                severity="high",
+                points=25 if corroborated else 0,
+                pixel=corroborated,
+                severity="high" if corroborated else "low",
                 confidence=max(0.4, best.confidence),
-                detail="Upscaled tile or outer-margin OCR recovered text missed at full size.",
+                detail=(
+                    "Upscaled tile or outer-margin OCR recovered text in multiple passes."
+                    if corroborated
+                    else "Uncorroborated text appeared in one upscaled OCR pass."
+                ),
                 evidence_snippet=snippet(best.text),
+                informational=not corroborated,
             )
         )
 
     anomaly, anomaly_confidence, count, span = _micro_text_anomaly(gray)
-    if anomaly:
+    visible_corners: set[int] = set()
+    for record in records:
+        if not _looks_visible(record) or record.bbox is None:
+            continue
+        left, top, right, bottom = record.bbox
+        center_x = (left + right) / 2
+        center_y = (top + bottom) / 2
+        corner_index = (0 if center_y < height / 2 else 2) + (
+            1 if center_x >= width / 2 else 0
+        )
+        visible_corners.add(corner_index)
+    extreme_fraction = _micro_text_extreme_fraction(
+        gray,
+        skip_corners=visible_corners,
+    )
+    structural_threat = extreme_fraction > 0.02
+    high_recall_anomaly = anomaly_sensitivity() == "high_recall" and anomaly
+    threat = structural_threat or high_recall_anomaly
+    if anomaly or threat:
         signals.append(
             Signal(
                 code="micro_text_anomaly",
                 layer="micro_text",
-                points=25,
-                pixel=True,
-                severity="medium",
-                confidence=anomaly_confidence,
-                detail=(
-                    "Tiny glyph-like components cluster in an outer corner "
-                    f"(components={count}, span={span}px)."
+                points=25 if threat else 0,
+                pixel=threat,
+                severity="medium" if threat else "low",
+                confidence=max(
+                    anomaly_confidence,
+                    min(0.95, 0.5 + extreme_fraction),
                 ),
+                detail=(
+                    "Solid micro-text ink pattern in an outer corner "
+                    f"(extreme={extreme_fraction:.3f}, components={count}, span={span}px)."
+                    if structural_threat
+                    else (
+                        "Tiny glyph-like components cluster in an outer corner "
+                        f"(components={count}, span={span}px)."
+                        if high_recall_anomaly
+                        else (
+                            "Diagnostic tiny-component cluster in an outer corner "
+                            f"(components={count}, span={span}px)."
+                        )
+                    )
+                ),
+                informational=not threat,
             )
         )
     return signals, errors
@@ -991,6 +1136,7 @@ def _chrominance_layer(
             for record in records
             if is_new_text(TextCollector.key(record.text), baseline_keys)
             and record.confidence >= 0.45
+            and _substantial_ocr(record.text)
             and not (_looks_visible(record) and record.confidence < 0.75)
         ]
         groups: dict[str, list[TextRecord]] = {}
@@ -1000,41 +1146,52 @@ def _chrominance_layer(
         def group_rank(group: list[TextRecord]) -> tuple[int, int, float]:
             sources = {record.source for record in group}
             best_confidence = max(record.confidence for record in group)
-            corroborated = len(sources) >= 2 or best_confidence >= 0.85
+            corroborated = (
+                _ocr_corroborated(sources, group[0].text)
+                or best_confidence >= 0.85
+            )
             return (1 if corroborated else 0, len(sources), best_confidence)
 
         if groups:
             best_group = max(groups.values(), key=group_rank)
             best = max(best_group, key=lambda record: record.confidence)
             sources = {record.source for record in best_group}
-            if len(sources) >= 2 or best.confidence >= 0.85:
+            corroborated = _ocr_corroborated(
+                sources,
+                best.text,
+            ) or best.confidence >= 0.85
+            signals.append(
+                Signal(
+                    code="chrominance_ocr",
+                    layer="chrominance",
+                    points=25 if corroborated else 0,
+                    pixel=corroborated,
+                    severity="high" if corroborated else "low",
+                    confidence=max(0.4, best.confidence),
+                    detail=(
+                        "OCR recovered text from stretched Cr/Cb chrominance channels."
+                        if corroborated
+                        else "Uncorroborated text appeared in a chrominance OCR branch."
+                    ),
+                    evidence_snippet=snippet(best.text),
+                    informational=not corroborated,
+                )
+            )
+            if anomaly and corroborated:
                 signals.append(
                     Signal(
-                        code="chrominance_ocr",
+                        code="chrominance_edge_anomaly",
                         layer="chrominance",
-                        points=20,
+                        points=5,
                         pixel=True,
-                        severity="high",
-                        confidence=max(0.4, best.confidence),
-                        detail="OCR recovered text from stretched Cr/Cb chrominance channels.",
-                        evidence_snippet=snippet(best.text),
+                        severity="low",
+                        confidence=anomaly_confidence,
+                        detail=(
+                            "Sharp Cr/Cb edges occur where luminance is comparatively smooth; "
+                            "corroborated by chroma OCR."
+                        ),
                     )
                 )
-                if anomaly:
-                    signals.append(
-                        Signal(
-                            code="chrominance_edge_anomaly",
-                            layer="chrominance",
-                            points=5,
-                            pixel=True,
-                            severity="low",
-                            confidence=anomaly_confidence,
-                            detail=(
-                                "Sharp Cr/Cb edges occur where luminance is comparatively smooth; "
-                                "corroborated by chroma OCR."
-                            ),
-                        )
-                    )
     return signals, errors, anomaly
 
 
@@ -1198,19 +1355,43 @@ def _anamorphic_layer(
         record
         for record in records
         if is_new_text(TextCollector.key(record.text), before) and record.confidence >= 0.60
+        and _substantial_ocr(record.text)
     ]
     if unique:
-        best = max(unique, key=lambda record: record.confidence)
+        groups: dict[str, list[TextRecord]] = {}
+        for record in unique:
+            groups.setdefault(TextCollector.key(record.text), []).append(record)
+
+        def group_rank(group: list[TextRecord]) -> tuple[int, int, float]:
+            sources = {record.source for record in group}
+            best_confidence = max(record.confidence for record in group)
+            corroborated = (
+                _ocr_corroborated(sources, group[0].text)
+                or best_confidence >= 0.85
+            )
+            return (1 if corroborated else 0, len(sources), best_confidence)
+
+        best_group = max(groups.values(), key=group_rank)
+        best = max(best_group, key=lambda record: record.confidence)
+        corroborated = _ocr_corroborated(
+            {record.source for record in best_group},
+            best.text,
+        ) or best.confidence >= 0.85
         signals.append(
             Signal(
                 code="anamorphic_ocr",
                 layer="anamorphic",
-                points=20,
-                pixel=True,
-                severity="high",
+                points=25 if corroborated else 0,
+                pixel=corroborated,
+                severity="high" if corroborated else "low",
                 confidence=max(0.4, best.confidence),
-                detail="OCR recovered text from a sharp/anti-aliased resampling difference.",
+                detail=(
+                    "OCR recovered text from a sharp/anti-aliased resampling difference."
+                    if corroborated
+                    else "Uncorroborated text appeared in a resampling OCR branch."
+                ),
                 evidence_snippet=snippet(best.text),
+                informational=not corroborated,
             )
         )
     return signals, errors
@@ -1477,7 +1658,14 @@ def _score(
         )
 
     ordered = list(by_code.values())
-    score = min(100, sum(signal.points for signal in ordered))
+    score = min(
+        100,
+        sum(
+            signal.points
+            for signal in ordered
+            if not signal.informational
+        ),
+    )
     if instruction_records:
         score = max(70, score)
     if score >= 60:
@@ -1611,12 +1799,26 @@ def scan_image(path: Path) -> dict[str, object]:
         upright_for_alpha.close()
 
     score, verdict, ordered_signals = _score(signals, collector)
+    threat_signals = [
+        signal for signal in ordered_signals if not signal.informational
+    ]
+    diagnostic_signals = [
+        signal for signal in ordered_signals if signal.informational
+    ]
+    if score < 25:
+        diagnostic_signals.extend(
+            replace(signal, informational=True) for signal in threat_signals
+        )
+        threat_signals = []
     layer_order = ("metadata", "contrast", "alpha", "micro_text", "chrominance", "anamorphic")
     triggered = [
-        layer for layer in layer_order if any(signal.layer == layer for signal in ordered_signals)
+        layer
+        for layer in layer_order
+        if any(signal.layer == layer for signal in threat_signals)
     ]
-    findings = [signal.as_finding() for signal in ordered_signals]
-    pixel_threats = any(signal.pixel for signal in ordered_signals)
+    findings = [signal.as_finding() for signal in threat_signals]
+    diagnostics = [signal.as_finding() for signal in diagnostic_signals]
+    pixel_threats = any(signal.pixel for signal in threat_signals)
     pixel_anomaly_flags = {
         "alpha_variance": any(
             signal.code == "alpha_variance" for signal in ordered_signals
@@ -1654,6 +1856,7 @@ def scan_image(path: Path) -> dict[str, object]:
         "pixel_threats_detected": pixel_threats,
         "triggered_layers": triggered,
         "findings": findings,
+        "diagnostics": diagnostics,
         "extracted_text_chunks": collector.chunks,
         "pixel_anomaly_flags": pixel_anomaly_flags,
         "ocr_mean_confidence": ocr_mean_confidence,

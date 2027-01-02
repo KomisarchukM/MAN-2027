@@ -170,6 +170,7 @@ def _image_report(
         "pixel_threats_detected": bool(fragment["pixel_threats_detected"]),
         "triggered_layers": list(fragment["triggered_layers"]),
         "findings": list(fragment["findings"]),
+        "diagnostics": list(fragment.get("diagnostics", [])),
         "ai_analysis": ai_analysis,
         "cleaned_s3_key": cleaned_key,
         "cleaned_notice": CLEANED_NOTICE,

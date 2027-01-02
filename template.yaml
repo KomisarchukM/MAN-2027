@@ -31,6 +31,11 @@ Parameters:
     Default: "0"
     AllowedValues: ["0", "1"]
     Description: Set to 1 to allow vision calls for strong pixel anomalies.
+  AnomalySensitivity:
+    Type: String
+    Default: balanced
+    AllowedValues: [balanced, high_recall]
+    Description: balanced suppresses weak anomaly noise; high_recall keeps recall-oriented anomaly signals.
   BedrockTextModelId:
     Type: String
     Default: eu.amazon.nova-micro-v1:0
@@ -55,7 +60,7 @@ Parameters:
     MinValue: 1
   WorkerImageTag:
     Type: String
-    Default: v2
+    Default: v3
     Description: Bump this value for every worker image deployment.
 
 Resources:
@@ -287,6 +292,7 @@ Resources:
           BUCKET_NAME: !Ref ScannerBucket
           ENABLE_BEDROCK: !Ref EnableBedrock
           ENABLE_BEDROCK_VISION: !Ref EnableBedrockVision
+          ANOMALY_SENSITIVITY: !Ref AnomalySensitivity
           BEDROCK_TEXT_MODEL_ID: !Ref BedrockTextModelId
           BEDROCK_VISION_MODEL_ID: !Ref BedrockVisionModelId
           TESSERACT_LANG: eng+rus+ukr

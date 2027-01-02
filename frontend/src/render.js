@@ -169,6 +169,37 @@ function renderImage(image) {
   return article;
 }
 
+function renderDiagnostics(diagnostics) {
+  const details = element("details", { className: "card" });
+  details.append(
+    element("summary", {
+      text: `Technical diagnostics (${diagnostics.length})`,
+    }),
+  );
+  const list = element("ul", { className: "findings" });
+  for (const item of diagnostics) {
+    const entry = element("li");
+    entry.append(
+      element("strong", { text: item.code || item.layer || "diagnostic" }),
+      element("div", {
+        className: "finding-meta",
+        text: `${item.layer || "unknown"} · Confidence: ${Math.round(
+          Number(item.confidence || 0) * 100,
+        )}%`,
+      }),
+      element("div", { text: item.detail || "" }),
+    );
+    if (item.evidence_snippet) {
+      entry.append(
+        element("pre", { className: "evidence", text: item.evidence_snippet }),
+      );
+    }
+    list.append(entry);
+  }
+  details.append(list);
+  return details;
+}
+
 export function renderReport(report, container) {
   clear(container);
   if (report.status === "failed") {
@@ -203,6 +234,9 @@ export function renderReport(report, container) {
   const images = Array.isArray(report.images) ? report.images : [];
   for (const image of images) {
     container.append(renderImage(image));
+  }
+  if (Array.isArray(report.diagnostics) && report.diagnostics.length) {
+    container.append(renderDiagnostics(report.diagnostics));
   }
 }
 

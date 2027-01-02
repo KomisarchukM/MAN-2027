@@ -68,4 +68,22 @@ describe("report rendering", () => {
     renderReport(report({ cleaned_download_url: "javascript:alert(1)" }), container);
     expect(container.querySelector("a")).toBeNull();
   });
+
+  it("renders weak anomaly diagnostics in a collapsed section", () => {
+    const container = document.createElement("div");
+    const data = report();
+    data.diagnostics = [
+      {
+        code: "low_contrast_anomaly",
+        layer: "contrast",
+        confidence: 0.4,
+        detail: "Diagnostic low-amplitude texture indicator.",
+      },
+    ];
+    renderReport(data, container);
+    const details = container.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details.open).toBe(false);
+    expect(details.textContent).toContain("low_contrast_anomaly");
+  });
 });

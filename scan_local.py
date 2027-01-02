@@ -46,6 +46,7 @@ IMAGE_FIELDS = {
     "pixel_threats_detected",
     "triggered_layers",
     "findings",
+    "diagnostics",
     "ai_analysis",
     "cleaned_download_url",
     "cleaned_notice",
@@ -109,6 +110,7 @@ def _local_image_report(
         "pixel_threats_detected": bool(fragment["pixel_threats_detected"]),
         "triggered_layers": list(fragment["triggered_layers"]),
         "findings": list(fragment["findings"]),
+        "diagnostics": list(fragment.get("diagnostics", [])),
         "ai_analysis": ai_analysis,
         "cleaned_download_url": cleaned_path.resolve().as_uri(),
         "cleaned_notice": (

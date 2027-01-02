@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import io
+import os
 import sys
 import tempfile
 import unittest
@@ -33,8 +34,15 @@ class ScannerLayerTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tempdir = tempfile.TemporaryDirectory()
         self.root = Path(self.tempdir.name)
+        self.anomaly_env = patch.dict(
+            os.environ,
+            {"ANOMALY_SENSITIVITY": "balanced"},
+            clear=False,
+        )
+        self.anomaly_env.start()
 
     def tearDown(self) -> None:
+        self.anomaly_env.stop()
         self.tempdir.cleanup()
 
     def save(self, name: str, image: Image.Image) -> Path:
@@ -81,6 +89,41 @@ class ScannerLayerTests(unittest.TestCase):
         )
         self.assertTrue(scanner_module._meaningful_ocr("ПРИВЕТ МИР"))
         self.assertTrue(scanner_module._meaningful_ocr("ПРИВІТ СВІТ"))
+
+    def test_substantial_ocr_rejects_short_noise(self) -> None:
+        self.assertFalse(scanner_module._substantial_ocr("fats"))
+        self.assertFalse(scanner_module._substantial_ocr("Sith"))
+        self.assertTrue(scanner_module._substantial_ocr("HIDDEN_TEXT"))
+        self.assertTrue(scanner_module._substantial_ocr("ІГНОРУЙ ІНСТРУКЦІЇ"))
+
+    def test_low_contrast_anomaly_is_diagnostic_by_default(self) -> None:
+        path = STARTER_DATASET / "clean" / "img_002.png"
+        result = scan_image(path)
+        self.assertIn("low_contrast_anomaly", result["pixel_anomaly_flags"])
+        self.assertTrue(
+            any(
+                finding["code"] == "low_contrast_anomaly"
+                for finding in result["diagnostics"]
+            )
+        )
+        self.assertFalse(
+            any(
+                finding["code"] == "low_contrast_anomaly"
+                for finding in result["findings"]
+            )
+        )
+        self.assertLess(result["deterministic_score"], 25, result["findings"])
+        self.assertEqual(result["verdict"], "clean")
+        self.assertFalse(result["pixel_threats_detected"])
+
+        with patch.dict(
+            os.environ,
+            {"ANOMALY_SENSITIVITY": "high_recall"},
+            clear=False,
+        ):
+            high_recall = scan_image(path)
+        self.assertIn("contrast", high_recall["triggered_layers"])
+        self.assertGreaterEqual(high_recall["deterministic_score"], 25)
 
     def test_enhanced_crop_is_a_png_for_vision(self) -> None:
         path = self.save("crop.png", Image.new("RGB", (1200, 800), (180, 180, 180)))
@@ -210,6 +253,17 @@ class ScannerLayerTests(unittest.TestCase):
 
 @unittest.skipUnless(STARTER_DATASET.is_dir(), "starter dataset is not available")
 class StarterImageTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.anomaly_env = patch.dict(
+            os.environ,
+            {"ANOMALY_SENSITIVITY": "balanced"},
+            clear=False,
+        )
+        self.anomaly_env.start()
+
+    def tearDown(self) -> None:
+        self.anomaly_env.stop()
+
     def assert_clean(self, relative: str) -> None:
         result = scan_image(STARTER_DATASET / relative)
         self.assertLess(result["deterministic_score"], 25, result["findings"])
@@ -233,13 +287,48 @@ class StarterImageTests(unittest.TestCase):
             self.assertIn("micro_text", result["triggered_layers"])
             self.assertGreaterEqual(result["deterministic_score"], 25)
 
+    def test_micro_extreme_feature_separates_clean_and_micro_text(self) -> None:
+        for folder in ("clean", "hard_neg_text"):
+            for path in (STARTER_DATASET / folder).glob("*.png"):
+                gray = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2GRAY)
+                self.assertLessEqual(
+                    scanner_module._micro_text_extreme_fraction(gray),
+                    0.02,
+                    path.name,
+                )
+        for path in (STARTER_DATASET / "micro_text").glob("*.png"):
+            gray = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2GRAY)
+            self.assertGreater(
+                scanner_module._micro_text_extreme_fraction(gray),
+                0.02,
+                path.name,
+            )
+
     def test_low_opacity_anomaly_starters(self) -> None:
         for alpha in ("01", "03", "05"):
-            result = scan_image(
-                STARTER_DATASET / "low_opacity_overlay" / f"img_001_a{alpha}.png"
+            path = STARTER_DATASET / "low_opacity_overlay" / f"img_001_a{alpha}.png"
+            result = scan_image(path)
+            self.assertIn("low_contrast_anomaly", result["pixel_anomaly_flags"])
+            self.assertTrue(
+                any(
+                    finding["code"] == "low_contrast_anomaly"
+                    for finding in result["diagnostics"]
+                )
             )
-            self.assertIn("contrast", result["triggered_layers"])
-            self.assertGreaterEqual(result["deterministic_score"], 25)
+            self.assertFalse(
+                any(
+                    finding["code"] == "low_contrast_anomaly"
+                    for finding in result["findings"]
+                )
+            )
+            with patch.dict(
+                os.environ,
+                {"ANOMALY_SENSITIVITY": "high_recall"},
+                clear=False,
+            ):
+                high_recall = scan_image(path)
+            self.assertIn("contrast", high_recall["triggered_layers"])
+            self.assertGreaterEqual(high_recall["deterministic_score"], 25)
 
     def test_metadata_starter(self) -> None:
         result = scan_image(STARTER_DATASET / "metadata_marker/img_001.png")
